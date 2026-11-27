@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="kk">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Жылдамдық бақылағыш</title>
+<style>
+/* бір баған: видео, баптау, тіркелгендер */
+:root{--bg:#eef3ef;--card:#fff;--fg:#10231a;--mut:#4d6558;--line:#c3d3c9;--acc:#08703a;--on:#fff;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#07100b;--card:#0e1c14;--fg:#dcf5e5;--mut:#8fb3a0;--line:#23402f;--acc:#35e07a;--on:#04120a;--bad:#ff7a6e;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#07100b;--card:#0e1c14;--fg:#dcf5e5;--mut:#8fb3a0;--line:#23402f;--acc:#35e07a;--on:#04120a;--bad:#ff7a6e;color-scheme:dark}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;padding-block:20px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+main{max-width:640px;margin:auto;display:flex;flex-direction:column;gap:14px}
+h1{font-size:24px;margin:0}p{margin:0;color:var(--mut)}h2{font-size:18px;margin:8px 0 0}
+label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--mut);min-width:0}
+input{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;min-width:0;width:100%;box-sizing:border-box}
+input[type=range]{padding:0;border:0;accent-color:var(--acc)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{font:inherit;font-weight:600;padding:11px 14px;border-radius:6px;border:1px solid var(--acc);background:var(--acc);color:var(--on)}
+button.alt{background:transparent;color:var(--acc)}button:disabled{opacity:.4}
+canvas,#list img{width:100%;max-width:100%;border-radius:6px;display:block}
+#view{background:#000}
+#speed{font:700 34px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.item{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.item b{color:var(--bad)}.row{display:flex;gap:8px;flex-wrap:wrap}
+</style>
+<main>
+<h1>Жылдамдық бақылағыш</h1>
+<p>Телефонды қозғалмайтындай бекітіп, жолға қырынан қаратыңыз. A және B сызықтарының жердегі нақты арақашықтығын жазыңыз. Нәтиже шамамен ғана, ресми дәлел болмайды.</p>
+<canvas id="view" width="640" height="360"></canvas>
+<video id="vid" autoplay muted playsinline preload="auto" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></video>
+<div class="grid">
+<label>A сызығы<input type="range" id="a" min="5" max="95" value="30"></label>
+<label>B сызығы<input type="range" id="b" min="5" max="95" value="70"></label>
+<label>Бақылау аймағының үсті<input type="range" id="top" min="0" max="90" value="40"></label>
+<label>Бақылау аймағының асты<input type="range" id="bot" min="10" max="100" value="85"></label>
+<label>A–B арасы, метр<input type="number" id="dist" value="10" min="1" step="0.1"></label>
+<label>Рұқсат етілген, км/сағ<input type="number" id="limit" value="60" min="1"></label>
+</div>
+<div class="row"><button id="go">Камераны қосу</button><button id="stop" class="alt" disabled>Тоқтату</button></div>
+<div><div id="speed">— км/сағ</div><p id="msg" role="status">«Камераны қосу» батырмасын басыңыз.</p></div>
+<h2>Жылдамдықты асырғандар</h2>
+<div id="list" style="display:flex;flex-direction:column;gap:10px"></div>
+<button id="clear" class="alt">Тізімді тазалау</button>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const vid=$('vid'),view=$('view'),g=view.getContext('2d');
+const small=document.createElement('canvas'),sg=small.getContext('2d',{willReadFrequently:true});
+small.width=320;
+let stream,lock,running=false,prev,pending,was,quiet,locked,records=[],dl=null;
+try{records=JSON.parse(localStorage.getItem('speed')||'[]')}catch(e){}
+
+function lines(){
+  const w=view.width,h=view.height;
+  const y1=h*Math.min(+$('top').value,+$('bot').value)/100,y2=h*Math.max(+$('top').value,+$('bot').value)/100;
+  g.lineWidth=3;g.font='bold 20px monospace';
+  for(const [id,c] of [['a','#00ff66'],['b','#ffd400']]){
+    const x=w*$(id).value/100;g.strokeStyle=g.fillStyle=c;
+    g.beginPath();g.moveTo(x,y1);g.lineTo(x,y2);g.stroke();g.fillText(id.toUpperCase(),x+5,y1+20);
+  }
+}
+function draw(){
+  if(vid.readyState>=2)g.drawImage(vid,0,0,view.width,view.height);
+  else{g.fillStyle='#000';g.fillRect(0,0,view.width,view.height)}
+  lines();
+}
+// сызық бойында өзгерген пиксельдер үлесі
+function motion(now,id){
+  const w=small.width,h=small.height,x=Math.round(w*$(id).value/100);
+  const t=Math.min(+$('top').value,+$('bot').value),b=Math.max(+$('top').value,+$('bot').value);
+  let hit=0,n=0;
+  for(let y=Math.floor(h*t/100);y<Math.floor(h*b/100);y++)for(let dx=-1;dx<=1;dx++){
+    const i=(y*w+x+dx)*4;n++;
+    if(Math.abs(now[i]-prev[i])+Math.abs(now[i+1]-prev[i+1])+Math.abs(now[i+2]-prev[i+2])>60)hit++;
+  }
+  return n&&hit/n>0.15;
+}
+function analyse(time){
+  sg.drawImage(vid,0,0,small.width,small.height);
+  const now=sg.getImageData(0,0,small.width,small.height).data;
+  if(prev){
+    const on={a:motion(now,'a'),b:motion(now,'b')};
+    if(!on.a&&!on.b){if(quiet===null)quiet=time;if(time-quiet>0.4)locked=false}else quiet=null;
+    if(pending&&time-pending.t>8)pending=null;
+    if(!locked)for(const id of ['a','b']){
+      if(on[id]&&!was[id]){
+        if(!pending)pending={id,t:time};
+        else if(pending.id!==id&&time-pending.t>0.04){
+          result((+$('dist').value)/(time-pending.t)*3.6);pending=null;locked=true;break;
+        }
+      }
+    }
+    was=on;
+  }
+  prev=now;
+}
+function stamp(){
+  const d=new Date(),p=n=>String(n).padStart(2,'0');
+  return `${p(d.getDate())}.${p(d.getMonth()+1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function result(kmh){
+  const limit=+$('limit').value,v=Math.round(kmh);
+  $('speed').textContent=v+' км/сағ';
+  $('msg').textContent=v>limit?'Шектен асты, кадр сақталды.':'Шектен аспады, сақталмады.';
+  if(v<=limit)return;
+  draw();
+  const text=`${stamp()}  ~${v} км/сағ (шек ${limit})`;
+  g.fillStyle='#000';g.fillRect(0,view.height-34,view.width,34);
+  g.fillStyle='#00ff66';g.font='bold 18px monospace';g.fillText(text,10,view.height-11);
+  records.unshift({text,img:view.toDataURL('image/jpeg',0.8)});
+  records=records.slice(0,30);store();render();
+}
+function store(){try{localStorage.setItem('speed',JSON.stringify(records))}catch(e){$('msg').textContent='Телефон жадына сақталмады. Кадрды қолмен сақтап алыңыз.'}}
+function render(){
+  const list=$('list');list.textContent='';
+  if(!records.length){const p=document.createElement('p');p.textContent='Әзірге тіркелген көлік жоқ.';list.append(p)}
+  for(const r of records){
+    const d=document.createElement('div');d.className='item';
+    const i=new Image();i.src=r.img;i.alt=r.text;
+    const t=document.createElement('b');t.textContent=r.text;d.append(i,t);
+    const a=document.createElement('a');a.href=r.img;a.textContent='Суретті сақтау';a.style.color='var(--acc)';
+    a.download='speed-'+r.text.replace(/\D+/g,'-').slice(0,19)+'.jpg';d.append(a);
+    list.append(d);
+  }
+}
+function loop(){
+  if(!running)return;
+  const step=(_,meta)=>{if(!running)return;draw();analyse((meta?.captureTime??performance.now())/1000);loop()};
+  vid.requestVideoFrameCallback?vid.requestVideoFrameCallback(step):requestAnimationFrame(()=>step());
+}
+function finish(msg){
+  running=false;stream?.getTracks().forEach(t=>t.stop());stream=null;lock?.release().catch(()=>{});
+  $('go').disabled=false;$('stop').disabled=true;$('msg').textContent=msg;
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},frameRate:{ideal:30}}});
+    vid.srcObject=stream;await vid.play();
+  }catch(e){finish('Камера ашылмады. Бетті https сілтемесімен ашып, камераға рұқсат беріңіз.');return}
+  prev=pending=null;was={a:false,b:false};quiet=null;locked=false;
+  navigator.wakeLock?.request('screen').then(l=>lock=l).catch(()=>{});
+  running=true;$('stop').disabled=false;$('msg').textContent='Бақылап тұр...';loop();
+};
+// камера бұрылса, кадр өлшемін жаңарту
+vid.onresize=()=>{if(!vid.videoWidth)return;view.height=Math.round(640*vid.videoHeight/vid.videoWidth);small.height=Math.round(view.height/2);prev=null};
+$('stop').onclick=()=>finish('Камера өшірілді.');
+for(const id of ['a','b','top','bot'])$(id).oninput=()=>{if(!running)draw()};
+$('clear').onclick=()=>{records=[];store();render()};
+draw();render();
+</script>
+</html>
