@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="kk">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI камера</title>
+<style>
+body{margin:0;background:#000;color:#00ff66;font:15px ui-monospace,monospace;text-align:center}
+canvas{display:block;width:100%;max-height:75vh;object-fit:contain}
+div{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:10px}
+button{font:inherit;padding:10px 14px;background:#000;color:#00ff66;border:1px solid #00ff66;border-radius:6px}
+button[aria-pressed=true]{background:#00ff66;color:#000}
+p{margin:6px 12px 16px}
+</style>
+<canvas id="c" width="480" height="640"></canvas>
+<video id="v" playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<div>
+<button id="start">Камераны қосу</button><button id="flip">Камераны ауыстыру</button>
+<button data-k="obj" aria-pressed="true">Заттар</button><button data-k="face" aria-pressed="true">Бет</button>
+<button data-k="pose" aria-pressed="true">Дене</button><button data-k="hand" aria-pressed="true">Қол</button>
+</div>
+<p id="msg" role="status">«Камераны қосу» басыңыз. Алғашқы жүктелу баяу болады.</p>
+<script type="module">
+const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d'),v=$('v'),msg=t=>$('msg').textContent=t;
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const M='https://storage.googleapis.com/mediapipe-models/';
+const KK={person:'адам',bottle:'бөтелке',book:'кітап','cell phone':'телефон',cup:'кесе',chair:'орындық',laptop:'ноутбук',keyboard:'пернетақта',mouse:'тышқан',tv:'теледидар',car:'көлік',truck:'жүк көлігі',bus:'автобус',bicycle:'велосипед',motorcycle:'мотоцикл',dog:'ит',cat:'мысық',horse:'жылқы',cow:'сиыр',sheep:'қой',clock:'сағат',backpack:'рюкзак',bed:'төсек',couch:'диван','dining table':'үстел',spoon:'қасық',fork:'шанышқы',knife:'пышақ',bowl:'тостаған',apple:'алма',banana:'банан',remote:'пульт',scissors:'қайшы',vase:'ваза','potted plant':'гүл','traffic light':'бағдаршам'};
+const on={obj:true,face:true,pose:true,hand:true},res={},models={};
+let lib,facing='environment',stream,running=false,loading=false,n=0,last=0;
+
+async function load(){
+  lib=await import(LIB+'/vision_bundle.mjs');
+  const files=await lib.FilesetResolver.forVisionTasks(LIB+'/wasm');
+  const make=async(key,cls,path,extra,name)=>{
+    msg(name+' моделі жүктелуде...');
+    models[key]=await lib[cls].createFromOptions(files,{baseOptions:{modelAssetPath:M+path},runningMode:'VIDEO',...extra});
+  };
+  await make('obj','ObjectDetector','object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite',{scoreThreshold:0.35,maxResults:10},'Заттар');
+  await make('face','FaceLandmarker','face_landmarker/face_landmarker/float16/1/face_landmarker.task',{numFaces:2},'Бет');
+  await make('pose','PoseLandmarker','pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',{numPoses:1},'Дене');
+  await make('hand','HandLandmarker','hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',{numHands:2},'Қол');
+}
+async function camera(){
+  stream?.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:640}}});
+  v.srcObject=stream;await v.play();
+}
+const X=p=>p.x*c.width,Y=p=>p.y*c.height;
+function dot(p,r,col){g.fillStyle=col;g.beginPath();g.arc(X(p),Y(p),r,0,7);g.fill()}
+function bones(pts,links,col){
+  g.strokeStyle=col;g.lineWidth=3;
+  for(const {start,end} of links){const a=pts[start],b=pts[end];
+    if((a.visibility??1)<0.5&&a.visibility!==0||(b.visibility??1)<0.5&&b.visibility!==0)continue;
+    g.beginPath();g.moveTo(X(a),Y(a));g.lineTo(X(b),Y(b));g.stroke()}
+}
+function label(text,x,y,col){g.font='bold 16px monospace';g.fillStyle='#000';g.fillRect(x,y-17,g.measureText(text).width+8,20);g.fillStyle=col;g.fillText(text,x+4,y-2)}
+function box(pts,text,col){
+  const xs=pts.map(X),ys=pts.map(Y),x=Math.min(...xs),y=Math.min(...ys);
+  g.strokeStyle=col;g.lineWidth=2;g.strokeRect(x,y,Math.max(...xs)-x,Math.max(...ys)-y);label(text,x,Math.max(18,y),col);
+}
+function frame(){
+  if(!running)return;
+  requestAnimationFrame(frame);
+  if(v.readyState<2||v.currentTime===last)return;
+  last=v.currentTime;
+  if(c.width!==v.videoWidth){c.width=v.videoWidth;c.height=v.videoHeight}
+  // телефон қызып кетпес үшін әр кадрда бір ғана модель жұмыс істейді
+  const active=Object.keys(on).filter(k=>on[k]);
+  if(active.length){
+    const k=active[n++%active.length];
+    try{res[k]=models[k].detectForVideo(v,performance.now())}catch(e){msg('Қате: '+e.message)}
+  }
+  g.drawImage(v,0,0,c.width,c.height);
+  if(on.obj)for(const d of res.obj?.detections??[]){
+    const b=d.boundingBox,cat=d.categories[0];
+    g.strokeStyle='#ff3333';g.lineWidth=2;g.strokeRect(b.originX,b.originY,b.width,b.height);
+    label(`${KK[cat.categoryName]??cat.categoryName} ${cat.score.toFixed(2)}`,b.originX,Math.max(18,b.originY),'#ff5555');
+  }
+  if(on.face)for(const f of res.face?.faceLandmarks??[]){for(const p of f)dot(p,1.3,'#00ff66');box(f,'бет','#ffdd00')}
+  if(on.pose)for(const p of res.pose?.landmarks??[]){
+    bones(p,lib.PoseLandmarker.POSE_CONNECTIONS.filter(l=>l.start>10&&l.end>10),'#3355ff');
+    p.slice(11).forEach(q=>{if((q.visibility??1)>=0.5||q.visibility===0)dot(q,4,'#fff')});
+  }
+  if(on.hand)for(const h of res.hand?.landmarks??[]){
+    bones(h,lib.HandLandmarker.HAND_CONNECTIONS,'#aa66ff');h.forEach(p=>dot(p,3,'#fff'));box(h,'қол','#00e5ff');
+  }
+}
+$('start').onclick=async()=>{
+  if(loading||running)return;loading=true;
+  try{await camera()}catch(e){loading=false;msg('Камера ашылмады. Камераға рұқсат беріңіз.');return}
+  try{if(!models.hand)await load()}catch(e){loading=false;msg('Модель жүктелмеді: '+e.message+'. Интернетті тексеріп, қайта басыңыз.');return}
+  loading=false;running=true;msg('Тану жүріп жатыр.');frame();
+};
+$('flip').onclick=async()=>{
+  facing=facing==='user'?'environment':'user';
+  if(stream)try{await camera();for(const k in res)delete res[k]}catch(e){msg('Камера ауыспады.')}
+};
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{
+  const k=b.dataset.k;on[k]=!on[k];b.setAttribute('aria-pressed',on[k]);
+});
+</script>
+</html>
